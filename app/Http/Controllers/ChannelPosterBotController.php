@@ -570,7 +570,13 @@ class ChannelPosterBotController extends Controller
 
             // سؤال کوتاهِ هر-بار: معادل متنی (بله/خیر/تنظیمات/دیگر نپرس/الان/صف).
             // لینکِ جدید (محتوای تازه) به‌دنبال نمی‌افتد — به جریان اصلی برمی‌گردد.
+            // FIX: Only intercept text as a signature answer if there's already
+            // pending content (content_type set). Otherwise, treat it as new
+            // content to publish, so text content gets the same signature-asking
+            // behavior as media content.
+            $hasPendingContent = !empty($state->data['content_type']);
             if ($state->state === self::STATE_AWAITING_DESTINATION
+                && $hasPendingContent
                 && !($state->data['ssig_answered'] ?? false)
                 && !str_contains($text, 'http')
             ) {
