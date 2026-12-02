@@ -303,9 +303,16 @@ class ContentSyncService
                     continue;
                 }
                 if ($verdict === null) {
-                    // تطبیق مبهم — تا بررسی ادمین به این مقصد ارسال نمی‌شود
-                    $excluded[] = [$destination, 'suspicious'];
-                    continue;
+                    // SAJEDI2 Phase 2 — Fix 3: fail-open برای مقصدهای هم‌پلتفرمِ مبهم.
+                    // تطبیق مبهم (مثلاً username مبدأ در مقابل chat id عددی مقصد)
+                    // دیگر مانع انتشار نمی‌شود؛ هشدار ثبت می‌شود تا ادمین بتواند
+                    // بررسی کند، ولی انتشار انجام می‌گیرد (fail-open).
+                    Log::warning('ContentSync: same-platform verdict ambiguous, failing open', [
+                        'destination' => $destination->id,
+                        'platform' => $destination->platform,
+                        'source_channel' => $content->source_channel_id,
+                    ]);
+                    // fall through to include in targets
                 }
                 // verdict === false: کانالِ دیگرِ همان پیام‌رسان → قابل انتشار
             }
@@ -366,14 +373,45 @@ class ContentSyncService
             return ltrim($sourceChannel, '0') === ltrim(ltrim($destChatId, '-'), '0');
         }
 
-        // مقایسه username (تلگرام/ایتا/سروش) — بی‌تفاوت به uppercase/lowercase و @
-        // (username معتبر مقصد از ستون channel_username یا خود channel_chat_id گرفته می‌شود)
+        // SAJEDI2 Phase 2 — Fix 3: وقتی مبدأ username است، مقصد را هم با
+        // channel_username و هم با channel_chat_id مقایسه می‌کنیم. اگر هر دو
+        // موجود باشند ولی هیچ‌کدام با مبدأ جور در نیفتد → مطمئنا کانال دیگر.
+        // فقط وقتی هیچ شناسه‌ی قابل‌مقایسه‌ای در مقصد نیست → null (مبهم).
         $sourceUser = ltrim($sourceChannel, '@');
-        $destUserRaw = ltrim($destUsername !== '' ? $destUsername : $destChatId, '@');
-        if (preg_match('/^[A-Za-z][A-Za-z0-9_\-]{2,}$/', $sourceUser) === 1
-            && preg_match('/^[A-Za-z][A-Za-z0-9_\-]{2,}$/', $destUserRaw) === 1
-        ) {
-            return strcasecmp($sourceUser, $destUserRaw) === 0;
+        $sourceIsUsername = preg_match('/^[A-Za-z][A-Za-z0-9_\-]{2,}$/', $sourceUser) === 1;
+
+        if ($sourceIsUsername) {
+            // مقایسه با channel_username
+            if ($destUsername !== ''
+                && preg_match('/^[A-Za-z][A-Za-z0-9_\-]{2,}$/', $destUsername) === 1
+            ) {
+                return strcasecmp($sourceUser, $destUsername) === 0;
+            }
+
+            // مقایسه با channel_chat_id (وقتی مقصد با username ذخیره شده)
+            $destChatIdAsUser = ltrim($destChatId, '@');
+            if ($destChatId !== ''
+                && !ctype_digit($destChatIdAsUser)
+                && preg_match('/^[A-Za-z][A-Za-z0-9_\-]{2,}$/', $destChatIdAsUser) === 1
+            ) {
+                return strcasecmp($sourceUser, $destChatIdAsUser) === 0;
+            }
+
+            // هر دو شناسه‌ی مقصد موجود بودند ولی هیچ‌کدام با username مبدأ
+            // جور در نیفتد → مطمئنا کانال دیگر (نه مبهم).
+            if ($destUsername !== '' || ($destChatId !== '' && !ctype_digit($destChatIdAsUser))) {
+                return false;
+            }
+
+            // مقصد هیچ شناسه‌ی username قابل‌مقایسه‌ای ندارد (فقط عددی یا خالی)
+            return null;
+        }
+
+        // مبدأ username نیست (مثلاً عددی) ولی مقصد username است — فرمت‌ها
+        // جور در نمی‌آیند؛ فقط وقتی مقصد اصلاً شناسه‌ی قابل‌مقایسه‌ای ندارد
+        // مبهم است.
+        if ($destUsername !== '' && preg_match('/^[A-Za-z][A-Za-z0-9_\-]{2,}$/', $destUsername) === 1) {
+            return false; // مقصد username دارد، مبدأ ندارد → کانال دیگر
         }
 
         // فرمت‌ها با هم جور در نمی‌آیند (مثلاً username در مقابل chat id عددی)
@@ -450,6 +488,8 @@ class ContentSyncService
      * ------------------------------------------------------------------ */
 
     /**
+     * @param bool $signatureEnabled SAJEDI2 Phase 2 — Fix 1: امضای مقصد اعمال
+     *   شود یا نه (از سؤال ویزاردِ امضا می‌آید؛ پیش‌فرض false برای سازگاری معکوس).
      * @return array{results: array, any_published: bool, destinations: Collection}
      */
     public function publishImmediate(
@@ -457,7 +497,8 @@ class ContentSyncService
         string $tag,
         ChannelPosterPublisher $publisher,
         ?string $adminChatId = null,
-        string $origin = 'bale'
+        string $origin = 'bale',
+        bool $signatureEnabled = false
     ): array {
         $targets = $this->resolveTargetsDetailed($content, $tag, $adminChatId, $origin)['targets'];
         $chunks = TextChunker::split((string) $content->text);
@@ -480,12 +521,47 @@ class ContentSyncService
                 (string) $destination->platform
             );
 
+            // SAJEDI2 Phase 2 — Fix 1: امضای مقصد (per-destination signature).
+            // هم‌خوان با مسیر رسانه‌ای publishPendingToTag و مسیر صفی
+            // ChannelPosterQueuePublishService::publishItem: امضا فقط وقتی
+            // $signatureEnabled true باشد (پاسخ کاربر یا سیاست always_apply).
+            //
+            // dedup: امضای مقصد و امضای منبع هر دو به انتها اضافه می‌شوند؛
+            // اگر امضای منبع (attribution) خالی باشد، فقط امضای مقصد و
+            // بالعکس. برای Eitaa→Eitaa، buildAttributionSuffix عنوان ویژه
+            // «لینک این پست در کانال اصلی» را برمی‌گرداند و امضای مقصد
+            // (لینک خود کانال) جدا از آن اضافه می‌شود — هر دو معتبرند.
+            $destinationSignature = '';
+            if ($signatureEnabled) {
+                $destinationsForTag = $this->service->resolveByTag($content->bot_id, $tag);
+                if ($destinationsForTag->isEmpty()) {
+                    $destinationsForTag = $this->service->resolveDestinations($content->bot_id, 'all');
+                }
+                $frozenSelection = $this->service->freezeSignatureSelections($content->bot_id, $tag);
+                if (\App\Services\ChannelPoster\SignatureSettingsService::isSmart($destination)) {
+                    $sig = $this->service->buildSignatureForDestination($destination, $frozenSelection);
+                } else {
+                    $sig = $this->service->buildSignature($content->bot_id, $tag, $destination->platform);
+                }
+                $destinationSignature = trim((string) ($sig['text'] ?? ''));
+            }
+
+            // ترکیب امضای مقصد + امضای منبع به‌عنوان یک سافیشِ واحد
+            $suffixParts = [];
+            if ($destinationSignature !== '') {
+                $suffixParts[] = $destinationSignature;
+            }
+            if (trim($attributionSuffix) !== '') {
+                $suffixParts[] = trim($attributionSuffix);
+            }
+            $combinedSuffix = implode("\n\n", $suffixParts);
+
             try {
                 [$ok, $lastMessageId, $error] = $this->publishChunks(
                     $publisher,
                     $destination,
                     $chunks,
-                    $attributionSuffix
+                    $combinedSuffix
                 );
             } catch (Throwable $e) {
                 $ok = false;

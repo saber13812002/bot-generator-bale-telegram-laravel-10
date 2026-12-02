@@ -1611,8 +1611,10 @@ class ContentSyncFlowTest extends TestCase
      * P4-§1: «هیچکدام» — هیچ مقصدی تغییر نمی‌کند و مبدأِ مبهم
      * (username در مقابل chat id عددی) اجازه‌ی انتشار نمی‌دهد.
      */
-    public function test_p4_unknown_source_none_keeps_destinations_suspicious(): void
+    public function test_p4_unknown_source_none_fails_open_on_ambiguous_verdict(): void
     {
+        // SAJEDI2 Phase 2 — Fix 3: verdict مبهم (username مبدأ در مقابل chat id عددی مقصد)
+        // دیگر مانع انتشار نمی‌شود (fail-open). مقصد منتشر می‌شود با هشدار در log.
         $bot = $this->createBot();
         $dest = ChannelPosterDestination::create([
             'bot_id' => $bot->id,
@@ -1637,10 +1639,11 @@ class ContentSyncFlowTest extends TestCase
         $this->assertNull($dest->channel_link);
         $this->assertSame(ChannelPosterBotController::STATE_SYNC_AWAITING_TEXT, $this->ownerState($bot->id)->state);
 
-        // متن: انتشاری نیست (مبدا مبهم)
+        // SAJEDI2 Phase 2 — Fix 3: verdict مبهم → fail-open → انتشار انجام می‌شود
         $this->postText($this->ownerChatId, 'متن مبدأ مبهم');
-        $this->assertSame([], $this->publisher->publishes);
-        $this->assertStringContainsString(trans('bot.channel_sync_no_targets'), (string) $this->publisher->lastPrivateText());
+        $this->assertNotEmpty($this->publisher->publishes);
+        $this->assertCount(1, $this->publisher->publishes);
+        $this->assertSame('eitaa', $this->publisher->publishes[0]['platform']);
     }
 
     /**

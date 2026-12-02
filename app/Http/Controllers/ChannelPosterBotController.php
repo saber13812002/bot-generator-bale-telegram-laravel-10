@@ -89,6 +89,8 @@ class ChannelPosterBotController extends Controller
     public const STATE_SYNC_AWAITING_TEXT = 'cp_sync_awaiting_text';
     public const STATE_SYNC_AWAITING_TAG = 'cp_sync_awaiting_tag';
     public const STATE_SYNC_AWAITING_SOURCE = 'cp_sync_awaiting_source';
+    // SAJEDI2 Phase 2 — Fix 2: سؤال امضا برای مسیر همگام‌سازی (text/sync)
+    public const STATE_SYNC_AWAITING_SIGNATURE = 'cp_sync_awaiting_signature';
 
     public function __construct(
         private ChannelPosterBotService $service,
@@ -1528,6 +1530,8 @@ class ChannelPosterBotController extends Controller
                 ? (string) $media['mime_type']
                 : null,
             'tag_keys' => array_map(fn (array $group) => $group['key'], $groups),
+            // SAJEDI2 Phase 2 — Fix 4: پلتفرم مبدأ برای تشخیص Eitaa→Eitaa
+            'source_platform' => $type,
         ];
 
         if (count($groups) <= 1) {
@@ -1731,7 +1735,12 @@ class ChannelPosterBotController extends Controller
             $destText = $finalText;
             $destParseMode = null;
             $destReplyMarkup = null;
-            if ($signatureEnabled && $destText !== null) {
+            // SAJEDI2 Phase 2 — Fix 4: برای Eitaa→Eitaa، امضای مقصد را سرکوب کن
+            // (لینک منبع در attribution suffix اضافه می‌شود؛ امضای مقصد تکراری است)
+            $sourcePlatform = (string) $state->getData('source_platform', '');
+            $suppressSig = ($sourcePlatform === 'eitaa' && $destination->platform === 'eitaa');
+
+            if ($signatureEnabled && $destText !== null && !$suppressSig) {
                 // تنظیمات هوشمندِ مقصد → موتور سیاست؛ وگرنه legacy
                 if (SignatureSettingsService::isSmart($destination)) {
                     $sig = $this->service->buildSignatureForDestination($destination, $frozenSelection);
@@ -4898,7 +4907,28 @@ class ChannelPosterBotController extends Controller
             return;
         }
 
-        $this->syncPublish($publisher, $botItem, $type, $chatId, $content, $tagResult['tag']);
+        // SAJEDI2 Phase 2 — Fix 2: قبل از انتشار، سیاست امضا را بررسی کن.
+        // اگر سیاست ask_every_post باشد، سؤال امضا بپرس و منتظر بمان.
+        // اگر always_apply یا disabled باشد، مستقیم منتشر کن.
+        $tag = $tagResult['tag'];
+        $destinations = $this->service->resolveByTag($botItem->id, $tag);
+        if ($destinations->isEmpty()) {
+            $destinations = $this->service->resolveDestinations($botItem->id, 'all');
+        }
+        $policy = \App\Services\ChannelPoster\SignatureSettingsService::effectiveApplicationPolicy($destinations);
+
+        if ($policy === \App\Services\ChannelPoster\SignatureSettingsService::APPLY_ASK_EVERY_POST) {
+            $this->setState($botItem, $chatId, $type, self::STATE_SYNC_AWAITING_SIGNATURE, [
+                'content_id' => $content->id,
+                'tag' => $tag,
+            ]);
+            $this->askSyncSignature($publisher, $botItem, $type, $chatId, $content, $tag);
+            return;
+        }
+
+        // always_apply یا disabled → بدون سؤال مستقیم
+        $signatureEnabled = $policy === \App\Services\ChannelPoster\SignatureSettingsService::APPLY_ALWAYS;
+        $this->syncPublish($publisher, $botItem, $type, $chatId, $content, $tag, $signatureEnabled);
     }
 
     /**
@@ -4926,7 +4956,24 @@ class ChannelPosterBotController extends Controller
             return;
         }
 
-        $this->syncPublish($publisher, $botItem, $type, $chatId, $content, $tag);
+        // SAJEDI2 Phase 2 — Fix 2: بررسی سیاست امضا بعد از انتخاب تگ
+        $destinations = $this->service->resolveByTag($botItem->id, $tag);
+        if ($destinations->isEmpty()) {
+            $destinations = $this->service->resolveDestinations($botItem->id, 'all');
+        }
+        $policy = \App\Services\ChannelPoster\SignatureSettingsService::effectiveApplicationPolicy($destinations);
+
+        if ($policy === \App\Services\ChannelPoster\SignatureSettingsService::APPLY_ASK_EVERY_POST) {
+            $this->setState($botItem, $chatId, $type, self::STATE_SYNC_AWAITING_SIGNATURE, [
+                'content_id' => $content->id,
+                'tag' => $tag,
+            ]);
+            $this->askSyncSignature($publisher, $botItem, $type, $chatId, $content, $tag);
+            return;
+        }
+
+        $signatureEnabled = $policy === \App\Services\ChannelPoster\SignatureSettingsService::APPLY_ALWAYS;
+        $this->syncPublish($publisher, $botItem, $type, $chatId, $content, $tag, $signatureEnabled);
     }
 
     private function handleSyncTagChoice(
@@ -4942,6 +4989,9 @@ class ChannelPosterBotController extends Controller
 
     /**
      * fast mode — مرحله ۳: انتشار (فوری یا صف) + تأیید کوتاه + آماده لینک بعدی.
+     *
+     * @param bool $signatureEnabled SAJEDI2 Phase 2 — Fix 1/2: امضای مقصد اعمال
+     *   شود یا نه (از سؤال ویزاردِ امضا یا سیاست always_apply می‌آید).
      */
     private function syncPublish(
         ChannelPosterPublisher $publisher,
@@ -4949,7 +4999,8 @@ class ChannelPosterBotController extends Controller
         string $type,
         string $chatId,
         ContentSyncContent $content,
-        string $tag
+        string $tag,
+        bool $signatureEnabled = false
     ): void {
         $mode = ContentSyncAdminPrefs::getMode($botItem->id, $chatId, $type);
 
@@ -4974,7 +5025,7 @@ class ChannelPosterBotController extends Controller
         }
 
         // انتشار فوری
-        $outcome = $this->contentSync->publishImmediate($content, $tag, $publisher, $chatId, $type);
+        $outcome = $this->contentSync->publishImmediate($content, $tag, $publisher, $chatId, $type, $signatureEnabled);
 
         if ($outcome['destinations']->isEmpty()) {
             $this->clearState($botItem, $chatId, $type);
@@ -4984,6 +5035,70 @@ class ChannelPosterBotController extends Controller
 
         $this->clearState($botItem, $chatId, $type);
         $publisher->sendPrivateMessage($chatId, $this->contentSync->buildFastConfirmation($content));
+    }
+
+    /**
+     * SAJEDI2 Phase 2 — Fix 2: سؤال امضا برای مسیر همگام‌سازی (text/sync).
+     *
+     * وقتی سیاست امضا ask_every_post است، قبل از انتشار سؤال کوتاه
+     * «با امضا یا بی‌امضا؟» نمایش داده می‌شود. پاسخ کاربر در state ذخیره
+     * می‌شود و بعد از تأیید، syncPublish() با $signatureEnabled فراخوانی
+     * می‌شود.
+     */
+    private function askSyncSignature(
+        ChannelPosterPublisher $publisher,
+        Bot $botItem,
+        string $type,
+        string $chatId,
+        ContentSyncContent $content,
+        string $tag
+    ): void {
+        $msg = trans('bot.channel_poster_ssig_ask_this_post');
+        $rows = [
+            [
+                ['text' => trans('bot.channel_poster_ssig_btn_yes'), 'callback_data' => 'cps:sig:yes'],
+                ['text' => trans('bot.channel_poster_ssig_btn_no'), 'callback_data' => 'cps:sig:no'],
+            ],
+        ];
+
+        $this->sendNativeHintIfNeeded($publisher, $chatId, $type, $msg, $rows, [
+            trans('bot.channel_poster_ssig_text_hint_yes'),
+            trans('bot.channel_poster_ssig_text_hint_no'),
+        ]);
+    }
+
+    /**
+     * SAJEDI2 Phase 2 — Fix 2: پاسخ سؤال امضای مسیر همگام‌سازی.
+     *
+     * callback: cps:sig:yes / cps:sig:no
+     * بعد از پاسخ، مستقیم به syncPublish() می‌رود (فرآیند fast mode:
+     * انتشار فوری یا صف بر اساس تنظیمات ادمین).
+     */
+    private function handleSyncSignatureCallback(
+        ChannelPosterPublisher $publisher,
+        ?string $callbackId,
+        Bot $botItem,
+        string $type,
+        string $chatId,
+        bool $signatureEnabled
+    ): void {
+        $state = $this->getState($botItem, $chatId, $type);
+        if (!$state || $state->state !== self::STATE_SYNC_AWAITING_SIGNATURE) {
+            return;
+        }
+
+        $content = ContentSyncContent::find((int) $state->getData('content_id', 0));
+        $tag = (string) $state->getData('tag', '');
+
+        if (!$content || $tag === '') {
+            $this->clearState($botItem, $chatId, $type);
+            $publisher->sendPrivateMessage($chatId, trans('bot.channel_sync_content_expired'));
+            return;
+        }
+
+        $publisher->answerCallback($callbackId);
+        $this->clearState($botItem, $chatId, $type);
+        $this->syncPublish($publisher, $botItem, $type, $chatId, $content, $tag, $signatureEnabled);
     }
 
     private function handleSettingsCommand(
@@ -5406,6 +5521,12 @@ class ChannelPosterBotController extends Controller
                 'set_by_chat_id' => $chatId,
             ])->save();
             $publisher->answerCallback($callbackId, trans('bot.channel_sync_settings_saved', ['label' => $this->attributionLabel($value)]));
+            return;
+        }
+
+        // SAJEDI2 Phase 2 — Fix 2: پاسخ سؤال امضای همگام‌سازی
+        if ($data === 'cps:sig:yes' || $data === 'cps:sig:no') {
+            $this->handleSyncSignatureCallback($publisher, $callbackId, $botItem, $type, $chatId, $data === 'cps:sig:yes');
             return;
         }
 
