@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Helpers\TokenHelper;
 use App\Interfaces\Services\ChannelPosterBotService;
 use App\Services\ChannelPoster\SignatureRenderer;
+use App\Services\ChannelPoster\SignatureAttributionEngine;
 use App\Interfaces\Services\ChannelPosterPublisherFactory;
 use App\Models\Bot;
 use App\Models\ChannelPosterDestination;
@@ -35,6 +36,7 @@ class ChannelPosterQueuePublishService
         private ChannelPosterPublisherFactory $publisherFactory,
         private \App\Services\ContentSync\ContentSyncService $contentSync,
         private ChannelPosterMediaStore $mediaStore,
+        private SignatureAttributionEngine $engine,
     ) {
     }
 
@@ -162,74 +164,60 @@ class ChannelPosterQueuePublishService
                     continue;
                 }
 
-                // امضای لینک‌دارِ مخصوص همین پلتفرم + parse_mode آن (+ دکمهٔ button-type)
-                $destText = $text;
-                $destParseMode = null;
-                $destReplyMarkup = null;
-                if ($item->signature_enabled && $destText !== null) {
-                    // CP-SMART-SIGNATURE-SETTINGS: تنظیمات هوشمندِ مقصد (signature_settings ≠ null)
-                    // → موتور سیاست + انتخاب فریزشدهٔ صف (retry-stable)؛ وگرنه مسیر legacy
-                    if (\App\Services\ChannelPoster\SignatureSettingsService::isSmart($destination)) {
-                        $sig = $this->service->buildSignatureForDestination(
-                            $destination,
-                            $frozenSelection
-                        );
-                    } else {
-                        $sig = $this->service->buildSignature($bot->id, $tag, $destination->platform);
-                    }
-                    if ($sig['text'] !== '' || (is_array($sig['button'] ?? null) && $sig['button'] !== [])) {
-                        // guard طول caption (فقط رسانه) — هرگز متن اصلی کوتاه نمی‌شود
-                        if ($item->content_type !== 'text'
-                            && $destText !== ''
-                            && !SignatureRenderer::fitsCaption(mb_strlen($destText), mb_strlen($sig['text'] ?? ''))
-                        ) {
-                            Log::warning('[ChannelPoster] Signature dropped: caption would exceed limit', [
-                                'queue_id' => $item->id,
-                                'platform' => $destination->platform,
-                                'base_length' => mb_strlen($destText),
-                                'signature_length' => mb_strlen($sig['text'] ?? ''),
-                            ]);
-                        } else {
-                            $destText .= $sig['text'];
-                            $destParseMode = $sig['parse_mode'];
-                            $destReplyMarkup = $sig['button'] ?? null;
-                        }
-                    } else {
-                        // P1: هشدار امزای handle که ساخته نشد (عدم شناسهٔ معتبر)
-                        if (($destination->signature_type ?? null) === SignatureRenderer::TYPE_HANDLE
-                            && $destination->signature_enabled !== false
-                        ) {
-                            $missingHandleDests[] = $destination;
-                        }
-                    }
-                }
-                if ($destText !== null && $attributionContent !== null) {
-                    $attributionSuffix = trim($this->contentSync->buildAttributionSuffix(
-                        $attributionContent,
-                        (string) $item->source_attribution,
-                        (string) $destination->platform
-                    ));
-                    if ($attributionSuffix !== '') {
-                        $destText .= "\n\n" . $attributionSuffix;
-                    }
+                // §unify: امضا + نسبت منبع از طریق موتور مشترک (مطابق مسیر immediate)
+                $rendered = $this->engine->renderForDestination(
+                    $bot->id,
+                    $tag,
+                    $destination,
+                    (string) $item->content_type,
+                    $text,
+                    (bool) $item->signature_enabled,
+                    $frozenSelection,
+                    (string) ($item->source_attribution ?? \App\Models\ContentSyncAdminPrefs::ATTR_NONE),
+                    $attributionContent
+                );
+                $destText = $rendered['text'];
+                $destParseMode = $rendered['parse_mode'];
+                $destReplyMarkup = $rendered['button'];
+
+                // P1: هشدار امزای handle که ساخته نشد (عدم شناسهٔ معتبر)
+                if ($item->signature_enabled
+                    && ($destination->signature_type ?? null) === SignatureRenderer::TYPE_HANDLE
+                    && $destination->signature_enabled !== false
+                    && !$rendered['signature_applied']
+                ) {
+                    $missingHandleDests[] = $destination;
                 }
 
-                $result = $publisher->publish(
-                    $destination->channel_chat_id,
-                    $item->content_type,
-                    $destText,
-                    $item->file_id,
-                    $destination->platform,
-                    $destination->bot_token,
-                    $item->media_path,
-                    $item->file_name,
-                    $item->mime_type,
-                    $destParseMode,
-                    $destReplyMarkup
-                );
-                $ok = $result['success'] ?? false;
-                $messageId = $result['message_id'] ?? null;
-                $error = $result['error'] ?? null;
+                $ok = false;
+                $messageId = null;
+                $error = null;
+                try {
+                    $result = $publisher->publish(
+                        $destination->channel_chat_id,
+                        $item->content_type,
+                        $destText,
+                        $item->file_id,
+                        $destination->platform,
+                        $destination->bot_token,
+                        $item->media_path,
+                        $item->file_name,
+                        $item->mime_type,
+                        $destParseMode,
+                        $destReplyMarkup
+                    );
+                    $ok = $result['success'] ?? false;
+                    $messageId = $result['message_id'] ?? null;
+                    $error = $result['error'] ?? null;
+                } catch (Throwable $e) {
+                    $ok = false;
+                    $error = TokenHelper::redactTokens($e->getMessage());
+                    Log::warning('[ChannelPoster] Queue destination publish threw', [
+                        'queue_id' => $item->id,
+                        'destination_id' => $destination->id,
+                        'error' => $error,
+                    ]);
+                }
 
                 $this->service->logPublish(
                     $bot->id,

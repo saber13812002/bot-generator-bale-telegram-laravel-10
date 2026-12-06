@@ -19,6 +19,7 @@ use App\Services\ChannelPosterQueuePublishService;
 use App\Services\ChannelPoster\ChannelHandleExtractor;
 use App\Services\ChannelPoster\SignatureRenderer;
 use App\Services\ChannelPoster\SignatureSettingsService;
+use App\Services\ChannelPoster\SignatureAttributionEngine;
 use App\Services\ContentSync\ContentSyncService;
 use App\Services\ContentSync\PostUrlParser;
 use App\Services\SyncPlatformRegistry;
@@ -97,7 +98,8 @@ class ChannelPosterBotController extends Controller
         private ChannelPosterPublisherFactory $publisherFactory,
         private ChannelPosterQueuePublishService $queuePublishService,
         private ContentSyncService $contentSync,
-        private ChannelPosterMediaStore $mediaStore
+        private ChannelPosterMediaStore $mediaStore,
+        private SignatureAttributionEngine $engine
     ) {
     }
 
@@ -1534,6 +1536,67 @@ class ChannelPosterBotController extends Controller
             'source_platform' => $type,
         ];
 
+        // RAG record: create a ContentSyncContent for this media item so the
+        // publish path can record per-destination versions and apply
+        // source-attribution (or suppress it for synthetic internal:// URLs).
+        $sourceUrl = null;
+        $sourcePlatform = null;
+        $sourceChannelId = null;
+        $sourceMessageId = null;
+
+        $rawCaption = is_string($media['text'] ?? null) ? $media['text'] : null;
+        $parsedSource = null;
+        if ($rawCaption !== null && $rawCaption !== '') {
+            // Try whole-text first (caption is just a link), then scan for
+            // the first embedded URL in the caption.
+            $parsedSource = PostUrlParser::extractFromText($rawCaption);
+            if ($parsedSource === null && preg_match_all('#https?://[^\s<>"\'()\]\[]+#i', $rawCaption, $m) > 0) {
+                foreach ($m[0] as $candidate) {
+                    $parsedSource = PostUrlParser::parse($candidate);
+                    if ($parsedSource !== null) {
+                        break;
+                    }
+                }
+            }
+        }
+        if ($parsedSource !== null) {
+            $sourceUrl = (string) $parsedSource['canonical_url'];
+            $sourcePlatform = (string) $parsedSource['platform'];
+            $sourceChannelId = (string) $parsedSource['channel_identifier'];
+            $sourceMessageId = (string) $parsedSource['message_identifier'];
+        }
+
+        if ($sourceUrl === null) {
+            // No real source link → synthesize a unique isolated internal identity
+            $token = bin2hex(random_bytes(8));
+            $sourceUrl = "internal://{$type}/{$botItem->id}/{$token}";
+            $sourcePlatform = $type;
+            $sourceChannelId = 'local';
+            $sourceMessageId = $token;
+        }
+
+        $content = ContentSyncContent::create([
+            'bot_id' => $botItem->id,
+            'content_type' => ContentSyncContent::CONTENT_TYPE_MEDIA,
+            'text' => is_string($media['text'] ?? null) && trim($media['text']) !== '' ? $media['text'] : null,
+            'media_path' => $mediaPath,
+            'file_id' => $media['file_id'] ?? null,
+            'file_name' => is_string($media['file_name'] ?? null) && $media['file_name'] !== ''
+                ? (string) $media['file_name']
+                : null,
+            'mime_type' => is_string($media['mime_type'] ?? null) && $media['mime_type'] !== ''
+                ? (string) $media['mime_type']
+                : null,
+            'source_platform' => $sourcePlatform,
+            'source_channel_id' => $sourceChannelId,
+            'source_message_id' => $sourceMessageId,
+            'source_url' => $sourceUrl,
+            'source_url_raw' => null,
+            'created_by_chat_id' => $chatId,
+            'created_by_origin' => $type,
+        ]);
+        $pending['content_id'] = $content->id;
+
         if (count($groups) <= 1) {
             $tagKey = $groups[0]['key'] ?? '';
             $pending['selected_tag'] = $tagKey;
@@ -1725,62 +1788,91 @@ class ChannelPosterBotController extends Controller
         $results = [];
         $allOk = true;
         $localPath = is_string($mediaPath) && $mediaPath !== '' ? $mediaPath : null;
-        // CP-SMART-SIGNATURE-SETTINGS: random یک‌بار فریز می‌شود تا همهٔ مقصدها
-        // انتخاب یکسان/ثابت ببینند (برای retry از صف استفاده می‌شود)
+        $isMedia = $contentType !== 'text';
+        $contentId = $state?->getData('content_id') !== null ? (int) $state->getData('content_id') : null;
+        $content = $contentId !== null ? ContentSyncContent::find($contentId) : null;
+
+        // CP-SMART-SIGNATURE-SETTINGS: random one-time freeze for stability
         $frozenSelection = $signatureEnabled
             ? $this->service->freezeSignatureSelections($botItem->id, $tagKey)
             : null;
+
+        // Attribution mode from admin prefs
+        $attributionMode = ContentSyncAdminPrefs::getAttributionMode(
+            $botItem->id,
+            $chatId,
+            $type
+        );
         foreach ($destinations as $destination) {
             // امضای لینک‌دارِ مخصوص همین پلتفرم + parse_mode آن (+ دکمهٔ button-type)
-            $destText = $finalText;
-            $destParseMode = null;
-            $destReplyMarkup = null;
-            // SAJEDI2 Phase 2 — Fix 4: برای Eitaa→Eitaa، امضای مقصد را سرکوب کن
-            // (لینک منبع در attribution suffix اضافه می‌شود؛ امضای مقصد تکراری است)
-            $sourcePlatform = (string) $state->getData('source_platform', '');
-            $suppressSig = ($sourcePlatform === 'eitaa' && $destination->platform === 'eitaa');
+            // Route through the shared engine for consistent signature + attribution.
+            $rendered = $this->engine->renderForDestination(
+                $botItem->id,
+                $tagKey,
+                $destination,
+                $contentType,
+                is_string($finalText) ? $finalText : null,
+                $signatureEnabled,
+                $frozenSelection,
+                $attributionMode,
+                $content
+            );
 
-            if ($signatureEnabled && $destText !== null && !$suppressSig) {
-                // تنظیمات هوشمندِ مقصد → موتور سیاست؛ وگرنه legacy
-                if (SignatureSettingsService::isSmart($destination)) {
-                    $sig = $this->service->buildSignatureForDestination($destination, $frozenSelection);
-                } else {
-                    $sig = $this->service->buildSignature($botItem->id, $tagKey, $destination->platform);
-                }
-                if ($sig['text'] !== '' || (is_array($sig['button'] ?? null) && $sig['button'] !== [])) {
-                    // guard طول caption (فقط رسانه) — هرگز متن اصلی کوتاه نمی‌شود
-                    if ($contentType !== 'text'
-                        && $destText !== ''
-                        && !SignatureRenderer::fitsCaption(mb_strlen($destText), mb_strlen($sig['text'] ?? ''))
-                    ) {
-                        Log::warning('[ChannelPoster] Signature dropped: caption would exceed limit', [
-                            'platform' => $destination->platform,
-                            'base_length' => mb_strlen($destText),
-                            'signature_length' => mb_strlen($sig['text'] ?? ''),
-                        ]);
-                    } else {
-                        $destText .= $sig['text'];
-                        $destParseMode = $sig['parse_mode'];
-                        $destReplyMarkup = $sig['button'] ?? null;
-                    }
-                }
+            $ok = false;
+            $messageId = null;
+            $error = null;
+            try {
+                $result = $publisher->publish(
+                    $destination->channel_chat_id,
+                    $contentType,
+                    $rendered['text'],
+                    is_string($fileId) ? $fileId : null,
+                    $destination->platform,
+                    $destination->bot_token,
+                    $localPath,
+                    is_string($fileName) && $fileName !== '' ? $fileName : null,
+                    is_string($mimeType) && $mimeType !== '' ? $mimeType : null,
+                    $rendered['parse_mode'],
+                    $rendered['button']
+                );
+                $ok = $result['success'] ?? false;
+                $messageId = $result['message_id'] ?? null;
+                $error = $result['error'] ?? null;
+            } catch (Throwable $e) {
+                $ok = false;
+                $messageId = null;
+                $error = $e->getMessage();
             }
 
-            $result = $publisher->publish(
-                $destination->channel_chat_id,
-                $contentType,
-                $destText,
-                is_string($fileId) ? $fileId : null,
-                $destination->platform,
-                $destination->bot_token,
-                $localPath,
-                is_string($fileName) && $fileName !== '' ? $fileName : null,
-                is_string($mimeType) && $mimeType !== '' ? $mimeType : null,
-                $destParseMode,
-                $destReplyMarkup
-            );
-            $ok = $result['success'] ?? false;
-            $messageId = $result['message_id'] ?? null;
+            $urlInfo = $ok
+                ? \App\Services\ContentSync\PostUrlBuilder::build(
+                    $destination,
+                    $messageId,
+                    (string) ($destination->channel_username ?? '')
+                )
+                : ['url' => null, 'status' => \App\Models\ContentSyncVersion::LINK_NONE];
+
+            // Write back RAG version (per-destination containment: a DB error
+            // here must not abort the publish loop for remaining destinations)
+            if ($content !== null) {
+                try {
+                    $this->contentSync->upsertVersion($content, $destination, [
+                        'publish_status' => $ok ? \App\Models\ContentSyncVersion::STATUS_PUBLISHED : \App\Models\ContentSyncVersion::STATUS_FAILED,
+                        'message_id' => $messageId,
+                        'post_url' => $ok ? $urlInfo['url'] : null,
+                        'link_status' => $ok ? $urlInfo['status'] : \App\Models\ContentSyncVersion::LINK_NONE,
+                        'published_at' => $ok ? now() : null,
+                        'last_error' => $ok ? null : $error,
+                        'chunks_count' => 1,
+                    ]);
+                } catch (Throwable $e) {
+                    Log::error('[ChannelPoster] Failed to upsert ContentSyncVersion', [
+                        'content_id' => $content->id,
+                        'destination_id' => $destination->id,
+                        'error' => $e->getMessage(),
+                    ]);
+                }
+            }
 
             $this->service->logPublish(
                 $botItem->id,
@@ -1788,18 +1880,18 @@ class ChannelPosterBotController extends Controller
                 $destination->platform,
                 $ok,
                 $messageId,
-                isset($result['error']) ? $result['error'] : null,
+                $error,
                 null,
-                null,
-                null,
-                $state?->getData('content_id') !== null ? (int) $state->getData('content_id') : null
+                $ok ? $urlInfo['url'] : null,
+                $ok ? $urlInfo['status'] : null,
+                $contentId
             );
 
             $results[] = [
                 'destination_id' => $destination->id,
                 'platform' => $destination->platform,
                 'success' => $ok,
-                'error' => $result['error'] ?? null,
+                'error' => $error,
             ];
 
             if (!$ok) {

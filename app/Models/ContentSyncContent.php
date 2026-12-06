@@ -28,6 +28,10 @@ class ContentSyncContent extends Model
         'source_url',
         'source_url_raw',
         'tag',
+        'media_path',
+        'file_id',
+        'file_name',
+        'mime_type',
     ];
 
     protected $casts = [

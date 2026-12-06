@@ -172,6 +172,10 @@ trait UsesChannelPosterSqlite
             $table->string('source_url', 512);
             $table->string('source_url_raw', 512)->nullable();
             $table->string('tag', 64)->nullable();
+            $table->string('media_path', 1024)->nullable();
+            $table->string('file_id', 256)->nullable();
+            $table->string('file_name', 255)->nullable();
+            $table->string('mime_type', 128)->nullable();
             $table->timestamps();
             $table->unique(
                 ['bot_id', 'source_platform', 'source_channel_id', 'source_message_id'],
