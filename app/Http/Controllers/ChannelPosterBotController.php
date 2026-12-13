@@ -5019,8 +5019,34 @@ class ChannelPosterBotController extends Controller
         }
 
         // always_apply یا disabled → بدون سؤال مستقیم
-        $signatureEnabled = $policy === \App\Services\ChannelPoster\SignatureSettingsService::APPLY_ALWAYS;
+        $signatureEnabled = $this->autoPublishSignatureEnabled($policy, $destinations);
         $this->syncPublish($publisher, $botItem, $type, $chatId, $content, $tag, $signatureEnabled);
+    }
+
+    /**
+     * SAJEDI2 — مسیر fast/auto-publish: مقدار $signatureEnabled بر مبنای سیاست
+     * مؤثر تگ + ارادهٔ خودِ مقصدها (destination.signature_enabled) محاسبه می‌شود.
+     *
+     * قبل از این اصلاح، فقط سیاست بررسی می‌شد؛ وقتی سیاست != always_apply بود
+     * (مثلاً legacy با لینک، یا مقصدهای mixed)، $signatureEnabled = false پاس
+     * می‌شد و امضای مقصدهایی که صریحاً signature_enabled=1 داشتند ریخته می‌شد
+     * (محتوای ۴۳۴ — نسخه‌های ۱۱۱۰/۱۱۱۱). حالا اگر هر یک از مقصدهای تگ
+     * signature را فعال داشته باشد، کل انتشار با امضا انجام می‌شود (به‌صورت
+     * per-destination engine خودش تصمیم می‌گیرد چه مقصدها امضا بگیرند).
+     *
+     * مسیر تعاملی (publishPendingToTag) دست‌نخورده می‌ماند — آنجا انتخاب
+     * صریحِ کاربرِ هر-پست (خیر/الان/بله) باید بر ارادهٔ مقصد غلبه کند.
+     */
+    private function autoPublishSignatureEnabled(
+        string $policy,
+        \Illuminate\Support\Collection $destinations
+    ): bool {
+        if ($policy === \App\Services\ChannelPoster\SignatureSettingsService::APPLY_ALWAYS) {
+            return true;
+        }
+
+        return $destinations
+            ->contains(fn ($d) => \App\Services\ChannelPoster\SignatureSettingsService::isSignatureActive($d));
     }
 
     /**
@@ -5064,7 +5090,7 @@ class ChannelPosterBotController extends Controller
             return;
         }
 
-        $signatureEnabled = $policy === \App\Services\ChannelPoster\SignatureSettingsService::APPLY_ALWAYS;
+        $signatureEnabled = $this->autoPublishSignatureEnabled($policy, $destinations);
         $this->syncPublish($publisher, $botItem, $type, $chatId, $content, $tag, $signatureEnabled);
     }
 
