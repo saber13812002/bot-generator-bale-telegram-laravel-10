@@ -171,9 +171,10 @@ class Kernel extends ConsoleKernel
             ->withoutOverlapping()
             ->onOneServer();
 
-        // ارسال ساعتی محتوای کتابخانه (پادکست) به کاربرانی که در صف هستند
+        // ارسال هفتگی محتوای کتابخانه (پادکست) فقط به کاربران غیرفعال (۷+ روز بدون دریافت)
+        // یکشنبه ۰۵:۳۰ UTC = ۰۹:۰۰ تهران
         $schedule->command(ScheduleContentDelivery::class)
-            ->hourly()
+            ->weeklyOn(0, '05:30')
             ->withoutOverlapping()
             ->onOneServer();
 

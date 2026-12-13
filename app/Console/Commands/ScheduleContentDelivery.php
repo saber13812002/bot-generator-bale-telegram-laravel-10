@@ -25,7 +25,7 @@ class ScheduleContentDelivery extends Command
 
     public function handle(): int
     {
-        $this->info('📦 [ContentDelivery] Starting hourly delivery...');
+        $this->info('📦 [ContentDelivery] Starting weekly delivery (inactive users)...');
 
         $contentEndpoints = config('content_bots.content_endpoint_ids', ['book-library']);
         $bots = Bot::whereIn('endpoint_id', $contentEndpoints)->get();
@@ -40,6 +40,7 @@ class ScheduleContentDelivery extends Command
         $dryRun = $this->option('dry-run');
         $specificBotId = $this->option('bot-id');
         $specificCategoryId = $this->option('category-id');
+        $inactiveDays = (int) config('book_library.inactive_days', 7);
         $totalDelivered = 0;
 
         foreach ($bots as $botModel) {
@@ -76,9 +77,14 @@ class ScheduleContentDelivery extends Command
                         continue;
                     }
 
-                    // چک کردن اینکه آخرین ارسال حداقل ۱ ساعت گذشته
-                    if ($progress->updated_at && $progress->updated_at->gt(now()->subHour())) {
-                        continue;
+                    // دروازه هفتگی: فقط کاربرانی که ۷+ روز (پیکربنده) محتوایی دریافت نکرده‌اند.
+                    // تنها منبع‌حقیقتِ «غیرفعال بودن» همین فیلتر روی updated_at است؛
+                    // دروازه‌ی ساعتی قدیمی (subHour) حذف شد تا منطق تکراری نداشته باشیم.
+                    if (!$progress->updated_at) {
+                        continue; // NULL last-activity → skip (safe default)
+                    }
+                    if ($progress->updated_at->gt(now()->subDays($inactiveDays))) {
+                        continue; // still active (delivered within the window)
                     }
 
                     // پیدا کردن آیتم بعدی

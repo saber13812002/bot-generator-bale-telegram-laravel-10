@@ -1,6 +1,10 @@
 <?php
 
 return [
+    // How many days without a bot delivery before a user counts as "inactive"
+    // for the weekly content delivery job (targeting + 📭 nudge).
+    'inactive_days' => 7,
+
     'genres_per_page' => 5,
     'books_per_page' => 4,
 
